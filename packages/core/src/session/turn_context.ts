@@ -7,6 +7,7 @@
 
 import type { ModelInfo } from "@codex-ts/protocol";
 import type { Config } from "../config";
+import type { ToolRouter } from "../tools/router";
 
 export interface TurnContext {
   /** 对应 Rust 字段 sub_id：一次 turn 的唯一 ID。 */
@@ -19,4 +20,6 @@ export interface TurnContext {
   model_info: ModelInfo;
   /** 系统基础指令（原项目来自模型目录的 instructions_template）。 */
   base_instructions: string;
+  /** 对应 Rust 字段 tool_router：本次 turn 的工具规格与分发器（阶段二引入）。 */
+  tool_router: ToolRouter;
 }

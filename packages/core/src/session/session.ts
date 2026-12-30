@@ -1,17 +1,21 @@
-// 对应 codex-rs/core/src/session/mod.rs 与 session/session.rs（阶段一子集）。
+// 对应 codex-rs/core/src/session/mod.rs 与 session/session.rs（阶段二子集）。
 //
 // 原项目 Session::spawn 会初始化大量服务（鉴权、MCP、技能、插件、rollout 存储、环境等），
 // 本阶段只保留：
 //   - 两条通道：tx_sub（提交队列）与 rx_event（事件流）
 //   - 启动 submission_loop 后台任务
 //   - 对话历史（history）与 token 累计
-// 原项目用 SessionIo 把 tx_sub/rx_event 暴露给 CodexThread；阶段一简化后直接由 Session 持有。
+//   - 审批等待表（pending_approvals）：ExecApprovalRequest 事件 <-> Op::ExecApproval
+// 原项目用 SessionIo 把 tx_sub/rx_event 暴露给 CodexThread；TS 侧直接由 Session 持有。
 
 import { randomUUID } from "node:crypto";
 import type {
   Event,
   EventMsg,
+  Op,
+  ParsedCommand,
   ResponseItem,
+  ReviewDecision,
   TokenUsage,
   UserInput,
 } from "@codex-ts/protocol";
@@ -26,6 +30,16 @@ import type { TurnContext } from "./turn_context";
 export interface SessionSpawnArgs {
   config: Config;
   model_client: ModelClient;
+}
+
+/** 发起审批请求时需要携带的字段（对应 ExecApprovalRequestEvent 去掉自动生成字段）。 */
+export interface ExecApprovalRequestParams {
+  call_id: string;
+  turn_id: string;
+  command: string[];
+  cwd: string;
+  reason?: string;
+  parsed_cmd: ParsedCommand[];
 }
 
 function zero_token_usage(): TokenUsage {
@@ -52,6 +66,11 @@ export class Session {
   private active_submission_id = "init";
   private total_token_usage: TokenUsage = zero_token_usage();
   private loop_done: Promise<void> = Promise.resolve();
+
+  /** 待处理审批：key 为 call_id（对应原项目审查通道的 submission id）。 */
+  private readonly pending_approvals = new Map<string, (decision: ReviewDecision) => void>();
+  /** 正在执行的 turn 任务（阶段二允许多个提交并发处理，需跟踪以便优雅关闭）。 */
+  private readonly pending_turns = new Set<Promise<void>>();
 
   private constructor(config: Config, model_client: ModelClient) {
     this.thread_id = randomUUID();
@@ -97,6 +116,23 @@ export class Session {
     });
   }
 
+  /**
+   * 对应 CodexThread::submit(op: Op) -> String：
+   * 提交一条协议输入（阶段二只有 ExecApproval），返回 submission id。
+   */
+  async submit_op(op: Op): Promise<string> {
+    const id = randomUUID();
+    await new Promise<void>((resolve) => {
+      const submission_op: SubmissionOp = {
+        kind: "protocol",
+        op,
+        reply: () => resolve(),
+      };
+      this.tx_sub.push({ id, op: submission_op });
+    });
+    return id;
+  }
+
   /** 对应 Session::next_event：从事件流取出一条事件；队列关闭后返回 null。 */
   async next_event(): Promise<Event | null> {
     const result = await this.event_iterator.next();
@@ -113,7 +149,48 @@ export class Session {
     this.active_submission_id = submission_id;
   }
 
-  /** 对应 ContextManager 的历史读写（阶段一放在 Session 上，阶段四迁移为独立模块）。 */
+  /**
+   * 对应审批链路：发出 ExecApprovalRequest 事件并等待 Op::ExecApproval。
+   * 原项目通过 oneshot 通道 + submission id 关联；阶段二用 call_id 关联。
+   */
+  request_exec_approval(params: ExecApprovalRequestParams): Promise<ReviewDecision> {
+    return new Promise<ReviewDecision>((resolve) => {
+      this.pending_approvals.set(params.call_id, resolve);
+      this.rx_event.push({
+        id: this.active_submission_id,
+        msg: {
+          type: "exec_approval_request",
+          call_id: params.call_id,
+          turn_id: params.turn_id,
+          started_at_ms: Date.now(),
+          command: params.command,
+          cwd: params.cwd,
+          reason: params.reason,
+          parsed_cmd: params.parsed_cmd,
+        },
+      });
+    });
+  }
+
+  /** 对应 submission_loop 处理 Op::ExecApproval：唤醒等待中的审批请求。 */
+  resolve_exec_approval(id: string, decision: ReviewDecision): void {
+    const resolve = this.pending_approvals.get(id);
+    if (!resolve) {
+      return;
+    }
+    this.pending_approvals.delete(id);
+    resolve(decision);
+  }
+
+  /** 跟踪后台 turn 任务（submission_loop 以「启动但不阻塞」的方式运行 turn）。 */
+  track_turn(promise: Promise<void>): void {
+    this.pending_turns.add(promise);
+    void promise.finally(() => {
+      this.pending_turns.delete(promise);
+    });
+  }
+
+  /** 对应 ContextManager 的历史读写（阶段二放在 Session 上，阶段四迁移为独立模块）。 */
   record_items(items: ResponseItem[]): void {
     this.history.push(...items);
   }
@@ -138,10 +215,16 @@ export class Session {
     return { ...this.total_token_usage };
   }
 
-  /** 对应 Session::shutdown_and_wait：关闭提交队列并等待后台 submission_loop 退出。 */
+  /** 对应 Session::shutdown_and_wait：关闭提交队列并等待后台任务退出。 */
   async shutdown_and_wait(): Promise<void> {
     this.tx_sub.close();
+    // 释放仍在等待的审批，避免 turn 永久挂起。
+    for (const resolve of this.pending_approvals.values()) {
+      resolve({ type: "denied", rejection: "session shutting down" });
+    }
+    this.pending_approvals.clear();
     await this.loop_done;
+    await Promise.all([...this.pending_turns]);
     this.rx_event.close();
   }
 }

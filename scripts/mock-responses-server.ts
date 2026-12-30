@@ -3,17 +3,34 @@
 // 它按 OpenAI Responses API 的 SSE 格式返回事件：
 //   response.created -> response.output_item.added -> response.output_text.delta...
 //   -> response.output_item.done -> response.completed
-// 用于在没有 OPENAI_API_KEY 的环境下验证「CLI -> Session -> Turn -> SSE」完整链路。
+// 阶段二支持脚本化响应（`script`）：按请求序号依次返回文本或 function_call，
+// 用于演示/验证「模型调用工具 -> 执行 -> 回填 -> 再采样」的完整闭环。
 
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { pathToFileURL } from "node:url";
+
+/** 脚本中的一次工具调用（对应 Responses API 的 function_call item）。 */
+export interface MockToolCall {
+  name: string;
+  /** JSON 字符串，如 '{"cmd":"ls"}'。 */
+  arguments: string;
+  call_id?: string;
+}
+
+/** 脚本中的一次响应：文本回复、工具调用，或二者兼有。 */
+export interface MockResponse {
+  text?: string;
+  tool_calls?: MockToolCall[];
+}
 
 export interface MockServerOptions {
   /** 监听端口；0 表示随机分配空闲端口。 */
   port?: number;
   /** 根据请求体生成回复文本；默认回显最后一条 user 消息。 */
   response_text?: (request: unknown) => string;
+  /** 脚本化响应：数组按请求序号取，函数可按请求内容动态决定。 */
+  script?: MockResponse[] | ((request: unknown, index: number) => MockResponse | undefined);
 }
 
 export interface MockServer {
@@ -25,7 +42,15 @@ export interface MockServer {
 }
 
 type RequestBody = {
-  input?: Array<{ type?: string; role?: string; content?: Array<{ type?: string; text?: string }> }>;
+  input?: Array<{
+    type?: string;
+    role?: string;
+    content?: Array<{ type?: string; text?: string }>;
+    call_id?: string;
+    name?: string;
+    arguments?: string;
+    output?: string;
+  }>;
 };
 
 function last_user_text(body: RequestBody): string {
@@ -82,8 +107,23 @@ export function start_mock_server(options: MockServerOptions = {}): Promise<Mock
         return;
       }
       requests.push(body);
+      const request_index = requests.length - 1;
 
-      const text = options.response_text ? options.response_text(body) : default_response_text(body);
+      // 取脚本响应（数组按序号，函数按内容）；没有脚本时走默认文本回复。
+      let scripted: MockResponse | undefined;
+      if (typeof options.script === "function") {
+        scripted = options.script(body, request_index);
+      } else if (Array.isArray(options.script)) {
+        scripted = options.script[request_index];
+      }
+      const tool_calls = scripted?.tool_calls ?? [];
+      const text =
+        scripted?.text ??
+        (tool_calls.length > 0
+          ? ""
+          : options.response_text
+            ? options.response_text(body)
+            : default_response_text(body));
 
       res.writeHead(200, {
         "Content-Type": "text/event-stream",
@@ -98,52 +138,77 @@ export function start_mock_server(options: MockServerOptions = {}): Promise<Mock
       const response_id = `resp_mock_${requests.length}`;
       const message_id = `msg_mock_${requests.length}`;
 
+      const message_item =
+        text !== ""
+          ? {
+              id: message_id,
+              type: "message",
+              role: "assistant",
+              status: "completed",
+              content: [{ type: "output_text", text, annotations: [] }],
+            }
+          : null;
+
+      const function_items = tool_calls.map((call, i) => ({
+        id: `fc_mock_${requests.length}_${i}`,
+        type: "function_call",
+        name: call.name,
+        arguments: call.arguments,
+        call_id: call.call_id ?? `call_mock_${requests.length}_${i}`,
+        status: "completed",
+      }));
+
       send("response.created", {
         type: "response.created",
         response: { id: response_id, status: "in_progress" },
       });
-      send("response.output_item.added", {
-        type: "response.output_item.added",
-        output_index: 0,
-        item: { id: message_id, type: "message", role: "assistant", content: [] },
-      });
 
-      for (const delta of split_chunks(text, 4)) {
-        send("response.output_text.delta", {
-          type: "response.output_text.delta",
-          item_id: message_id,
+      // 1) 文本消息项（先 added，再 delta，最后 done）
+      if (message_item) {
+        send("response.output_item.added", {
+          type: "response.output_item.added",
           output_index: 0,
-          content_index: 0,
-          delta,
+          item: { id: message_id, type: "message", role: "assistant", content: [] },
+        });
+        for (const delta of split_chunks(text, 4)) {
+          send("response.output_text.delta", {
+            type: "response.output_text.delta",
+            item_id: message_id,
+            output_index: 0,
+            content_index: 0,
+            delta,
+          });
+        }
+        send("response.output_item.done", {
+          type: "response.output_item.done",
+          output_index: 0,
+          item: message_item,
         });
       }
 
-      send("response.output_item.done", {
-        type: "response.output_item.done",
-        output_index: 0,
-        item: {
-          id: message_id,
-          type: "message",
-          role: "assistant",
-          status: "completed",
-          content: [{ type: "output_text", text, annotations: [] }],
-        },
+      // 2) function_call 项（added -> done）
+      function_items.forEach((item, i) => {
+        const output_index = (message_item ? 1 : 0) + i;
+        send("response.output_item.added", {
+          type: "response.output_item.added",
+          output_index,
+          item: { ...item, status: "in_progress" },
+        });
+        send("response.output_item.done", {
+          type: "response.output_item.done",
+          output_index,
+          item,
+        });
       });
+
+      const output = [...(message_item ? [message_item] : []), ...function_items];
 
       send("response.completed", {
         type: "response.completed",
         response: {
           id: response_id,
           status: "completed",
-          output: [
-            {
-              id: message_id,
-              type: "message",
-              role: "assistant",
-              status: "completed",
-              content: [{ type: "output_text", text, annotations: [] }],
-            },
-          ],
+          output,
           usage: {
             input_tokens: 12,
             input_tokens_details: { cached_tokens: 0 },

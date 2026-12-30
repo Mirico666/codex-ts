@@ -4,7 +4,7 @@
 
 ## 复现约定
 
-- **包划分对应 Rust crate**：`codex-rs/<crate>` → `packages/<crate>`（阶段一为 `protocol`、`codex-api`、`core`、`exec`、`cli`）。
+- **包划分对应 Rust crate**：`codex-rs/<crate>` → `packages/<crate>`（阶段一为 `protocol`、`codex-api`、`core`、`exec`、`cli`；阶段二新增 `apply-patch`）。
 - **文件名、类型名、函数名与原项目一致**：文件沿用 `snake_case.ts`；函数保留 `snake_case`（如 `run_turn`、`build_responses_request`、`submission_loop`）；类型保持 `PascalCase`（如 `Session`、`TurnContext`、`EventMsg`）；JSON 字段保持原始 `snake_case`（与原项目 serde 序列化结果兼容）。
 - **逐步对齐，而非一次性照搬**：原项目一个文件常包含几十个分支/服务依赖；每阶段只抽取当前链路涉及的分支，其余在后续阶段按需加入。
 - **可离线验收**：不依赖真实 OpenAI Key 也能跑通链路（内置 mock Responses API 服务器）；真实调用走 `OPENAI_API_KEY`。
@@ -15,7 +15,7 @@
 | 阶段 | 主题 | 对应原项目核心模块 | 状态 |
 |---|---|---|---|
 | 1 | 最小对话闭环（CLI → 配置 → Session/Turn → ModelClient → SSE → 事件流） | `protocol`、`codex-api`、`core`（config/client/session/turn/thread_manager）、`exec`、`cli` | ✅ 已完成 |
-| 2 | 工具系统与执行闭环（function_call → 调度 → 执行 → 结果回填 → 再次采样） | `core/src/tools/*`、`core/src/exec.rs`、`apply-patch`、`turn_diff_tracker` | 待开始 |
+| 2 | 工具系统与执行闭环（function_call → 调度 → 执行 → 结果回填 → 再次采样） | `core/src/tools/*`、`core/src/exec.rs`、`apply-patch`、`protocol` 工具事件 | ✅ 已完成 |
 | 3 | 沙箱、审批与执行策略 | `sandboxing`、`linux-sandbox`、`execpolicy`、`core/src/exec_policy`、`network-proxy`、Guardian | 待开始 |
 | 4 | 持久化、历史与上下文管理 | `rollout`、`history`、`context_manager`、`compact`、`agents_md`、`state` | 待开始 |
 | 5 | TUI 交互界面 | `tui`（事件循环、聊天渲染、审批交互、斜杠命令） | 待开始 |
@@ -39,19 +39,23 @@
 
 详见 `docs/stage-01.md`。
 
-## 阶段 2：工具系统与执行闭环
+## 阶段 2：工具系统与执行闭环（已完成）
 
 **目标**：把「纯文本对话」升级为「Agent 工具循环」——模型返回 `function_call` 后，经 `ToolRouter`/`ToolRegistry`/`ToolCallRuntime` 执行本地工具，把 `function_call_output` 写回历史并再次采样，直到模型不再调用工具。
 
-**范围**
-- `protocol/src/models.ts`：启用 `function_call` / `function_call_output`；新增 `ExecCommandBegin/OutputDelta/End`、`PatchApplyBegin/End`、`TurnDiff` 等事件。
-- `core/src/tools/`：`spec_plan.ts`（工具注册与暴露策略）、`registry.ts`、`router.ts`、`parallel.ts`（并发 + 取消）、`handlers/shell_spec.ts`（`exec_command`）、`handlers/apply_patch_spec.ts`（`apply_patch`）。
-- `core/src/exec.rs`：子进程执行（流式 stdout/stderr、超时、输出上限 `EXEC_OUTPUT_MAX_BYTES`、进程组清理）。
-- `apply-patch` crate：patch 文本解析、文件写入、变更追踪（`turn_diff_tracker`）。
-- 最小审批：`AskForApproval`（阶段一只需 `on-request` / `never` 的基础分支，审批请求作为事件送到前端，由 exec 的 stdin 应答或自动拒绝）。
-- `run_sampling_request` 改为循环：`output_item_done(function_call)` → 工具执行 → 继续请求。
+**实际交付范围**
+- `protocol`：新增 `FunctionCall` / `FunctionCallOutput`、`AskForApproval`、`ReviewDecision`、`Op::ExecApproval`，以及 `ExecCommandBegin/OutputDelta/End`、`ExecApprovalRequest` 事件。
+- `codex-api`：`ResponsesApiTool`，请求携带工具规格。
+- `core/src/tools/`：`spec_plan.ts`、`registry.ts`、`router.ts`、`parallel.ts`、`approvals.ts`（安全命令白名单 + 审批请求）、`handlers/shell_spec.ts`（`exec_command`）、`handlers/exec_command.ts`（同步执行 + 事件 + 审批）、`handlers/apply_patch_spec.ts`、`handlers/apply_patch.ts`。
+- `core/src/exec.ts`：子进程执行（流式 stdout/stderr、超时进程组终止、字节上限截断）。
+- `apply-patch` 包：补丁解析（Add/Delete/Update/Move、`@@` 上下文、EOF）、`seek_sequence`、文件变更应用。
+- 审批：`approval_policy`（`untrusted` / `on-request` / `never`）+ `-a/--ask-for-approval`；`untrusted` 非白名单命令触发 `ExecApprovalRequest`，经 `Op::ExecApproval` 回复；非 TTY/JSON 自动拒绝。
+- `run_sampling_request` 工具循环；`submission_loop` 非阻塞启动 turn 以处理审批提交。
+- 未包含：补丁 diff 事件（`TurnDiff`）、旁路沙箱（阶段 3）、PTY 会话式 `exec_command`。
 
-**验收**：mock 服务器返回一个 `function_call`（如 `exec_command` 执行 `echo ok`），CLI 展示工具调用与结果并得到最终回答。
+**验收**：`pnpm test`（29 项通过）、`pnpm demo`（脚本化 mock 演示 `exec_command` 工具闭环）、`pnpm codex exec "...`（mock 或真实模型）。
+
+详见 `docs/stage-02.md`。
 
 ## 阶段 3：沙箱、审批与执行策略
 

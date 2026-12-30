@@ -18,6 +18,7 @@ function make_config(base_url: string): Config {
     model_provider_id: "local",
     model_providers: { local: { base_url, wire_api: "responses" } },
     base_instructions: null,
+    approval_policy: "on-request",
   };
 }
 
@@ -104,7 +105,9 @@ test("单轮链路：Session -> Turn -> ModelClient(SSE) -> 事件流与历史",
   assert.equal(request.parallel_tool_calls, true);
   assert.deepEqual(request.include, ["reasoning.encrypted_content"]);
   assert.equal(request.reasoning?.effort, "low");
-  assert.equal(request.tools, undefined);
+  // 阶段二：请求会携带两个内置工具规格（exec_command / apply_patch）。
+  const tool_names = (request.tools as Array<{ name: string }>).map((tool) => tool.name);
+  assert.deepEqual(tool_names, ["exec_command", "apply_patch"]);
   assert.equal(request.input[0]?.role, "developer");
   assert.match(request.input[0]?.content?.[0]?.text ?? "", /You are Codex/);
   assert.deepEqual(request.input[1], {

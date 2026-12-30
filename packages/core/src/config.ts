@@ -10,6 +10,7 @@
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import type { AskForApproval } from "@codex-ts/protocol";
 import { parse_toml, parse_toml_value, type TomlTable, type TomlValue } from "./utils/toml";
 
 /** 对应 model-provider-info crate 的 ModelProviderInfo（阶段一子集）。 */
@@ -20,7 +21,7 @@ export interface ModelProviderInfo {
   wire_api?: "responses";
 }
 
-/** 对应 core/src/config/mod.rs 的 Config（阶段一子集，字段名保持 Rust 命名）。 */
+/** 对应 core/src/config/mod.rs 的 Config（阶段二子集，字段名保持 Rust 命名）。 */
 export interface Config {
   codex_home: string;
   cwd: string;
@@ -28,19 +29,39 @@ export interface Config {
   model_provider_id: string;
   model_providers: Record<string, ModelProviderInfo>;
   base_instructions: string | null;
+  /** 对应 Config::approval_policy：命令执行审批策略（阶段二引入）。 */
+  approval_policy: AskForApproval;
 }
 
-/** 对应 core/src/config/mod.rs 的 ConfigOverrides（阶段一子集）。 */
+/** 对应 core/src/config/mod.rs 的 ConfigOverrides（阶段二子集）。 */
 export interface ConfigOverrides {
   model?: string;
   model_provider?: string;
   cwd?: string;
   base_instructions?: string;
+  /** 对应 `-a/--ask-for-approval` 与配置项 approval_policy。 */
+  approval_policy?: AskForApproval;
   /** 对应命令行 `-c key=value` 的原始覆盖串。 */
   raw_overrides?: string[];
 }
 
 export const DEFAULT_PROVIDER_ID = "openai";
+
+/** 对应 protocol.rs 的 AskForApproval 解析（kebab-case，兼容 on_request / on-failure 写法）。 */
+export function parse_approval_policy(value: string): AskForApproval {
+  switch (value) {
+    case "untrusted":
+      return "untrusted";
+    case "on-request":
+    case "on_request":
+    case "on-failure":
+      return "on-request";
+    case "never":
+      return "never";
+    default:
+      throw new Error(`invalid approval_policy: ${value}`);
+  }
+}
 
 /** 对应 model-provider-info 中 OpenAI 内置 provider 的默认值。 */
 function builtin_model_providers(): Record<string, ModelProviderInfo> {
@@ -158,6 +179,9 @@ export async function load_config(
     overrides.model_provider ?? string_field(table, "model_provider") ?? DEFAULT_PROVIDER_ID;
   const base_instructions =
     overrides.base_instructions ?? string_field(table, "base_instructions");
+  const approval_policy = parse_approval_policy(
+    overrides.approval_policy ?? string_field(table, "approval_policy") ?? "on-request",
+  );
   const configured_cwd = overrides.cwd ?? string_field(table, "cwd");
   const resolved_cwd = configured_cwd
     ? path.resolve(cwd, configured_cwd)
@@ -175,5 +199,6 @@ export async function load_config(
     model_provider_id,
     model_providers,
     base_instructions,
+    approval_policy,
   };
 }

@@ -3,7 +3,7 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { find_codex_home, load_config } from "../src/config";
+import { find_codex_home, load_config, parse_approval_policy } from "../src/config";
 import { parse_toml } from "../src/utils/toml";
 
 async function temp_codex_home(config_toml?: string): Promise<{ dir: string; restore: () => Promise<void> }> {
@@ -91,5 +91,23 @@ test("load_config 在没有 config.toml 时使用内置默认值", async (t) => 
   assert.equal(config.model, null);
   assert.equal(config.model_provider_id, "openai");
   assert.equal(config.model_providers.openai?.env_key, "OPENAI_API_KEY");
+  assert.equal(config.approval_policy, "on-request");
   assert.equal(find_codex_home(), home.dir);
+});
+
+test("load_config：approval_policy 支持 config.toml / 显式覆盖 / -c 覆盖", async (t) => {
+  const home = await temp_codex_home(`approval_policy = "untrusted"\n`);
+  t.after(() => home.restore());
+
+  const from_file = await load_config();
+  assert.equal(from_file.approval_policy, "untrusted");
+
+  const explicit = await load_config({ approval_policy: "never" });
+  assert.equal(explicit.approval_policy, "never");
+
+  const via_raw = await load_config({ raw_overrides: ["approval_policy=on_request"] });
+  assert.equal(via_raw.approval_policy, "on-request");
+
+  assert.equal(parse_approval_policy("on-failure"), "on-request");
+  assert.throws(() => parse_approval_policy("bogus"), /invalid approval_policy/);
 });

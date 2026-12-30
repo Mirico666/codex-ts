@@ -66,7 +66,7 @@ function provider_args(base_url: string): string[] {
 test("codex --version 与 --help", async () => {
   const version = await capture_output(() => main(["--version"]));
   assert.equal(version.code, 0);
-  assert.match(version.stdout, /^codex 0\.1\.0-ts-stage1/);
+  assert.match(version.stdout, /^codex 0\.1\.0-ts-stage2/);
 
   const help = await capture_output(() => main(["--help"]));
   assert.equal(help.code, 0);
@@ -76,7 +76,7 @@ test("codex --version 与 --help", async () => {
 test("codex 未实现子命令给出阶段提示并返回 1", async () => {
   const result = await capture_output(() => main(["login"]));
   assert.equal(result.code, 1);
-  assert.match(result.stderr, /not implemented in stage 1/);
+  assert.match(result.stderr, /not implemented in stage 2/);
 });
 
 test("codex exec <prompt>：人类可读流式输出", async (t) => {
@@ -107,5 +107,68 @@ test("codex exec --json：输出 JSONL 事件，可解析出 turn_complete", asy
     assert.equal(events[0]?.type, "session_configured");
     const complete = events.find((event) => event.type === "turn_complete");
     assert.equal(complete?.last_agent_message, "json reply");
+  });
+});
+
+test("codex exec：工具调用闭环在人类可读模式下展示命令与输出", async (t) => {
+  const server = await start_mock_server({
+    script: [
+      {
+        tool_calls: [
+          {
+            name: "exec_command",
+            arguments: JSON.stringify({ cmd: "echo cli-tool" }),
+            call_id: "call_cli_1",
+          },
+        ],
+      },
+      { text: "CLI tool done." },
+    ],
+  });
+  t.after(() => server.close());
+
+  await with_empty_codex_home(async () => {
+    const result = await capture_output(() =>
+      main(["exec", ...provider_args(`${server.url}/v1`), "run tool"]),
+    );
+    assert.equal(result.code, 0, result.stderr);
+    assert.match(result.stdout, /\$ echo cli-tool/);
+    assert.match(result.stdout, /cli-tool/);
+    assert.match(result.stdout, /CLI tool done\./);
+  });
+});
+
+test("codex exec --json -a untrusted：审批请求由非交互前端自动拒绝", async (t) => {
+  const server = await start_mock_server({
+    script: [
+      {
+        tool_calls: [
+          {
+            name: "exec_command",
+            arguments: JSON.stringify({ cmd: "touch nope.txt" }),
+            call_id: "call_cli_deny",
+          },
+        ],
+      },
+      { text: "done" },
+    ],
+  });
+  t.after(() => server.close());
+
+  await with_empty_codex_home(async () => {
+    const result = await capture_output(() =>
+      main(["exec", "--json", "-a", "untrusted", ...provider_args(`${server.url}/v1`), "run"]),
+    );
+    assert.equal(result.code, 0, result.stderr);
+    const events = result.stdout
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as { type: string; status?: string; call_id?: string });
+    const approval = events.find((event) => event.type === "exec_approval_request");
+    assert.equal(approval?.call_id, "call_cli_deny");
+    const end = events.find((event) => event.type === "exec_command_end");
+    assert.equal(end?.status, "declined");
+    const complete = events.find((event) => event.type === "turn_complete");
+    assert.ok(complete);
   });
 });

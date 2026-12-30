@@ -4,3 +4,4 @@ export * from "./protocol";
 export * from "./models";
 export * from "./user_input";
 export * from "./openai_models";
+export * from "./approvals";

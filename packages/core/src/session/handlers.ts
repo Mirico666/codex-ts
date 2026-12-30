@@ -1,13 +1,14 @@
-// 对应 codex-rs/core/src/session/handlers.rs（阶段一子集）。
+// 对应 codex-rs/core/src/session/handlers.rs（阶段二子集）。
 //
 // 原项目 submission_loop 负责消费提交队列并按 Op / SubmissionOp 分发：
-//   Op::Interrupt / Op::RealtimeConversationStart / ... / SubmissionOp::TurnInput -> turn_input::admit
-// 阶段一只保留 TurnInput：admit 返回 turn_id -> 构建 TurnContext -> 发 TurnStarted ->
-// run_turn -> 发 TurnComplete。
+//   Op::Interrupt / Op::ExecApproval / ... / SubmissionOp::TurnInput -> turn_input::admit
+// 阶段二加入 Protocol 提交分支：处理 Op::ExecApproval（审批决策），
+// 并让 TurnInput 不再阻塞提交队列——否则 turn 等待审批时无法收到审批 Op。
 
 import { randomUUID } from "node:crypto";
-import { DEFAULT_MODEL, model_info_for_slug } from "@codex-ts/protocol";
+import { DEFAULT_MODEL, model_info_for_slug, type Op } from "@codex-ts/protocol";
 import { BASE_INSTRUCTIONS } from "../prompts/base_instructions";
+import { build_tool_router } from "../tools/spec_plan";
 import type { AsyncQueue } from "../utils/async_queue";
 import type { Session } from "./session";
 import type { Submission, SubmissionOp } from "./submission";
@@ -16,21 +17,35 @@ import type { TurnContext } from "./turn_context";
 
 type TurnInputOp = Extract<SubmissionOp, { kind: "turn_input" }>;
 
-/** 对应 handlers.rs 的 submission_loop：阶段一按顺序串行处理每个提交。 */
+/**
+ * 对应 handlers.rs 的 submission_loop。
+ * turn_input 以前后台任务方式启动（不阻塞后续提交），protocol 提交同步处理。
+ */
 export async function submission_loop(
   sess: Session,
   rx_sub: AsyncQueue<Submission>,
 ): Promise<void> {
   for await (const sub of rx_sub) {
-    await handle_submission(sess, sub);
+    switch (sub.op.kind) {
+      case "turn_input": {
+        const turn = handle_turn_input(sess, sub, sub.op);
+        sess.track_turn(turn);
+        break;
+      }
+      case "protocol": {
+        handle_protocol_op(sess, sub.op.op);
+        sub.op.reply(sub.id);
+        break;
+      }
+    }
   }
 }
 
-/** 对应 submission_loop 中的 match sub.op：阶段一只有 turn_input 一个分支。 */
-async function handle_submission(sess: Session, sub: Submission): Promise<void> {
-  switch (sub.op.kind) {
-    case "turn_input":
-      await handle_turn_input(sess, sub, sub.op);
+/** 对应 handlers.rs 中按 Op 分发的主逻辑（阶段二只有 Op::ExecApproval）。 */
+function handle_protocol_op(sess: Session, op: Op): void {
+  switch (op.type) {
+    case "exec_approval":
+      sess.resolve_exec_approval(op.id, op.decision);
       break;
   }
 }
@@ -38,7 +53,7 @@ async function handle_submission(sess: Session, sub: Submission): Promise<void> 
 /**
  * 对应 handlers.rs 中 TurnInput admit 之后启动常规 turn 的流程。
  * 原项目先回复 TurnInputSubmission，再通过 task 系统启动 run_turn；
- * 阶段一简化为回复后直接 await run_turn（一个 turn 串行执行）。
+ * 阶段二仍简化为同函数内直接执行（由 submission_loop 负责不阻塞等待）。
  */
 async function handle_turn_input(
   sess: Session,
@@ -58,6 +73,7 @@ async function handle_turn_input(
     cwd: sess.config.cwd,
     model_info: model_info_for_slug(sess.config.model ?? DEFAULT_MODEL),
     base_instructions: sess.config.base_instructions ?? BASE_INSTRUCTIONS,
+    tool_router: build_tool_router(),
   };
 
   // 对应原项目 turn 启动时发送的 TurnStarted 事件。

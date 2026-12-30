@@ -176,6 +176,8 @@ importers:
         specifier: ^5.7.2
         version: 5.9.3
 
+  packages/apply-patch: {}
+
   packages/cli:
     dependencies:
       '@codex-ts/core':
@@ -196,6 +198,9 @@ importers:
 
   packages/core:
     dependencies:
+      '@codex-ts/apply-patch':
+        specifier: workspace:*
+        version: link:../apply-patch
       '@codex-ts/codex-api':
         specifier: workspace:*
         version: link:../codex-api

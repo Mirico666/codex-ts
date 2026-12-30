@@ -8,7 +8,7 @@ A staged TypeScript re-implementation of [`openai/codex`](https://github.com/ope
 ## 当前进度
 
 - ✅ **阶段 1**：最小对话闭环（CLI → 配置 → Session/Turn → ModelClient → Responses SSE → 事件流）——见 [`docs/stage-01.md`](docs/stage-01.md)
-- ⏳ 阶段 2：工具系统与执行闭环
+- ✅ **阶段 2**：工具系统与执行闭环（`exec_command` / `apply_patch`、工具循环、最小审批）——见 [`docs/stage-02.md`](docs/stage-02.md)
 - ⏳ 阶段 3：沙箱、审批与执行策略
 - ⏳ 阶段 4：持久化、历史与上下文管理
 - ⏳ 阶段 5：TUI 交互界面
@@ -21,11 +21,12 @@ A staged TypeScript re-implementation of [`openai/codex`](https://github.com/ope
 ```
 codex-ts/
 ├── packages/
-│   ├── protocol/    # 对应 codex-rs/protocol：事件与数据结构
-│   ├── codex-api/   # 对应 codex-rs/codex-api：Responses 请求与 SSE 解析
-│   ├── core/        # 对应 codex-rs/core：配置、ModelClient、Session/Turn、ThreadManager
-│   ├── exec/        # 对应 codex-rs/exec：非交互执行与事件输出
-│   └── cli/         # 对应 codex-rs/cli：命令行入口
+│   ├── protocol/     # 对应 codex-rs/protocol：事件与数据结构
+│   ├── codex-api/    # 对应 codex-rs/codex-api：Responses 请求与 SSE 解析
+│   ├── apply-patch/  # 对应 codex-rs/apply-patch：*** Begin Patch 补丁解析与应用
+│   ├── core/         # 对应 codex-rs/core：配置、ModelClient、Session/Turn、exec、tools/*
+│   ├── exec/         # 对应 codex-rs/exec：非交互执行与事件输出/审批交互
+│   └── cli/          # 对应 codex-rs/cli：命令行入口
 ├── scripts/         # mock Responses API 与 demo（非原项目代码）
 └── docs/            # 路线图与阶段报告
 ```
@@ -36,7 +37,7 @@ codex-ts/
 pnpm install
 pnpm typecheck
 pnpm test
-pnpm demo          # 无 API Key，使用内置 mock Responses API 跑通整条链路
+pnpm demo          # 无 API Key，使用内置 mock Responses API 跑通整条链路（含工具闭环）
 ```
 
 ### 使用真实 OpenAI 模型
@@ -46,7 +47,15 @@ export OPENAI_API_KEY=sk-...
 pnpm codex exec "用一句话介绍你自己"
 pnpm codex exec --json "hello"          # JSONL 事件输出
 echo "hello" | pnpm codex exec          # 从 stdin 读取 prompt
+pnpm codex exec -a untrusted "列出文件" # 非白名单命令需在 TTY 下审批（非 TTY 自动拒绝）
 ```
+
+### 审批策略
+
+`approval_policy` 可选 `untrusted` / `on-request`（默认）/ `never`，对应 CLI 的 `-a/--ask-for-approval`：
+
+- `untrusted`：只读安全白名单（如 `ls` / `cat` / `echo`）直接执行，其余命令先发 `ExecApprovalRequest`，等待 `Op::ExecApproval`；
+- `on-request` / `never`：阶段二（尚无沙箱）下直接执行。
 
 ### 配置
 
