@@ -1,0 +1,19 @@
+{
+  "name": "codex-ts",
+  "version": "0.1.0",
+  "private": true,
+  "description": "A staged TypeScript re-implementation of openai/codex (rust-v0.180.0) for learning agent architecture.",
+  "type": "module",
+  "packageManager": "pnpm@12.16.1",
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node --import tsx --test packages/*/tests/*.test.ts",
+    "codex": "tsx packages/cli/src/main.ts",
+    "demo": "tsx scripts/demo.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2"
+  }
+}

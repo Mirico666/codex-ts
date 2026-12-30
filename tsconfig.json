@@ -1,0 +1,27 @@
+{
+  "compilerOptions": {
+    "target": "ES2023",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "lib": ["ES2023"],
+    "types": ["node"],
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "noImplicitOverride": true,
+    "noFallthroughCasesInSwitch": true,
+    "exactOptionalPropertyTypes": false,
+    "verbatimModuleSyntax": true,
+    "allowImportingTsExtensions": true,
+    "skipLibCheck": true,
+    "noEmit": true,
+    "baseUrl": ".",
+    "paths": {
+      "@codex-ts/protocol": ["packages/protocol/src/index.ts"],
+      "@codex-ts/codex-api": ["packages/codex-api/src/index.ts"],
+      "@codex-ts/core": ["packages/core/src/index.ts"],
+      "@codex-ts/exec": ["packages/exec/src/lib.ts"],
+      "@codex-ts/cli": ["packages/cli/src/main.ts"]
+    }
+  },
+  "include": ["packages/*/src/**/*.ts", "packages/*/tests/**/*.ts", "scripts/**/*.ts"]
+}

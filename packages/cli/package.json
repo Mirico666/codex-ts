@@ -1,0 +1,14 @@
+{
+  "name": "@codex-ts/cli",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "codex": "./src/main.ts"
+  },
+  "dependencies": {
+    "@codex-ts/core": "workspace:*",
+    "@codex-ts/exec": "workspace:*",
+    "@codex-ts/protocol": "workspace:*"
+  }
+}
